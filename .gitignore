@@ -1,0 +1,22 @@
+node_modules/
+.next/
+out/
+dist/
+
+# 環境変数・秘密情報
+.env
+.env.local
+.env.*.local
+
+# アップロードされた名刺画像（ローカルストレージドライバ）
+storage/
+
+# OCR言語データのキャッシュ
+*.traineddata
+
+# ログ・OS固有ファイル
+npm-debug.log*
+.DS_Store
+
+*.tsbuildinfo
+next-env.d.ts

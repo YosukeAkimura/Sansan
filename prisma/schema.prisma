@@ -1,0 +1,367 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- Enums ----------
+
+enum UserRole {
+  ADMIN // テナント管理者：ユーザー管理・全名刺閲覧・設定
+  MEMBER // 一般：名刺の登録・編集・自分/共有名刺の閲覧
+  VIEWER // 閲覧のみ（Phase 4 で詳細化）
+}
+
+enum UserStatus {
+  ACTIVE
+  INVITED
+  SUSPENDED
+}
+
+enum CardVisibility {
+  PRIVATE // 所有者と ADMIN のみ
+  TENANT // テナント内全員に共有
+}
+
+enum CardStatus {
+  PROCESSING // アップロード直後、OCR実行中
+  NEEDS_REVIEW // OCR完了、確認待ち（低信頼項目あり得る）
+  CONFIRMED // ユーザー確認済み
+}
+
+enum OcrJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum CardImageSide {
+  FRONT
+  BACK
+}
+
+enum DuplicateStatus {
+  PENDING // 検出済み・未対応
+  MERGED // マージ済み
+  DISMISSED // 「別人」と判断
+}
+
+enum ContactEventType {
+  EXCHANGE // 名刺交換（初対面）
+  MEETING
+  CALL
+  EMAIL
+  EVENT // 展示会・セミナー等
+  OTHER
+}
+
+// ---------- テナント / 組織 ----------
+
+model Tenant {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique // URL識別子（例: acme）
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users        User[]
+  departments  Department[]
+  cards        BusinessCard[]
+  companies    Company[]
+  tags         Tag[]
+  activityLogs ActivityLog[]
+}
+
+model Department {
+  id       String  @id @default(cuid())
+  tenantId String
+  name     String
+  parentId String? // 部署階層（自己参照）
+
+  tenant   Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  parent   Department?  @relation("DeptTree", fields: [parentId], references: [id], onDelete: SetNull)
+  children Department[] @relation("DeptTree")
+  users    User[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, parentId, name])
+  @@index([tenantId])
+}
+
+model User {
+  id           String     @id @default(cuid())
+  tenantId     String
+  departmentId String?
+  email        String     @unique // ログインIDなのでグローバル一意
+  name         String
+  role         UserRole   @default(MEMBER)
+  status       UserStatus @default(ACTIVE)
+  passwordHash String? // SSOのみのユーザーは null（将来）
+
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  department    Department?    @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  identities    AuthIdentity[]
+  ownedCards    BusinessCard[] @relation("CardOwner")
+  contactEvents ContactEvent[]
+  activityLogs  ActivityLog[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+  @@index([tenantId, departmentId])
+}
+
+// 将来の SSO(SAML/OAuth) 用。MVP では passwordHash を User に置き、
+// 外部IdP連携時にレコードを追加する。
+model AuthIdentity {
+  id             String @id @default(cuid())
+  userId         String
+  provider       String // "google" | "saml:<idp-id>" など
+  providerUserId String // IdP側のユーザーID (sub)
+  metadata       Json?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@unique([provider, providerUserId])
+  @@index([userId])
+}
+
+// ---------- 会社（名寄せ用の正規化エンティティ） ----------
+
+model Company {
+  id             String  @id @default(cuid())
+  tenantId       String
+  name           String // 表示名（代表名）
+  nameNormalized String // 正規化名（法人格除去・全半角統一・小文字化）: 名寄せキー
+  domain         String? // メールドメイン（名寄せの補助キー）
+  industry       String?
+  url            String?
+  address        String?
+  memo           String?
+
+  tenant  Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cards   BusinessCard[]
+  aliases CompanyAlias[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, nameNormalized])
+  @@index([tenantId, domain])
+}
+
+// 表記ゆれ（「(株)アクメ」「アクメ株式会社」など）を吸収するエイリアス
+model CompanyAlias {
+  id             String @id @default(cuid())
+  companyId      String
+  tenantId       String
+  nameNormalized String
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, nameNormalized])
+  @@index([companyId])
+}
+
+// ---------- 名刺 ----------
+
+model BusinessCard {
+  id       String @id @default(cuid())
+  tenantId String
+  ownerId  String // 名刺交換した本人（アップロードした所有者）
+
+  companyId String? // 名寄せ後の Company への参照（null = 未名寄せ）
+
+  visibility CardVisibility @default(PRIVATE)
+  status     CardStatus     @default(PROCESSING)
+
+  // ---- OCR抽出項目（名刺に印刷されたスナップショット値） ----
+  fullName        String?
+  fullNameReading String? // ふりがな
+  companyName     String? // 印字どおりの会社名（正規化前）
+  departmentName  String?
+  title           String? // 役職
+  email           String?
+  phone           String?
+  mobile          String?
+  fax             String?
+  postalCode      String?
+  address         String?
+  url             String?
+  rawText         String? // OCR全文（検索・再マッピング用）
+
+  // 項目別信頼度 { fullName: 0.98, email: 0.42, ... } — 低信頼ハイライト用
+  fieldConfidence Json?
+
+  // ---- 接点情報 ----
+  exchangedAt      DateTime? // 名刺交換日
+  exchangedContext String? // 初対面の場（展示会名など）
+  lastContactedAt  DateTime? // 最終接触日（ContactEvent から更新）
+  memo             String?
+
+  // ---- ライフサイクル ----
+  deletedAt    DateTime? // 論理削除
+  mergedIntoId String? // マージで統合された場合の統合先
+
+  tenant     Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  owner      User           @relation("CardOwner", fields: [ownerId], references: [id])
+  company    Company?       @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  mergedInto BusinessCard?  @relation("CardMerge", fields: [mergedIntoId], references: [id], onDelete: SetNull)
+  mergedFrom BusinessCard[] @relation("CardMerge")
+
+  images        CardImage[]
+  ocrJobs       OcrJob[]
+  tags          CardTag[]
+  contactEvents ContactEvent[]
+  dupAsA        DuplicateCandidate[] @relation("DupCardA")
+  dupAsB        DuplicateCandidate[] @relation("DupCardB")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // search_text tsvector GENERATED COLUMN + GIN index は raw SQL migration で追加
+  @@index([tenantId, ownerId])
+  @@index([tenantId, companyId])
+  @@index([tenantId, status])
+  @@index([tenantId, deletedAt, visibility])
+  @@index([tenantId, email])
+}
+
+model CardImage {
+  id         String        @id @default(cuid())
+  cardId     String
+  tenantId   String
+  side       CardImageSide @default(FRONT)
+  storageKey String // StorageService 上のキー（例: {tenantId}/cards/{cardId}/{uuid}.jpg）
+  mimeType   String
+  sizeBytes  Int
+  width      Int?
+  height     Int?
+
+  card BusinessCard @relation(fields: [cardId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([cardId])
+  @@index([tenantId])
+}
+
+model OcrJob {
+  id       String       @id @default(cuid())
+  tenantId String
+  cardId   String
+  provider String // "tesseract" | "google-vision" | "mock"
+  status   OcrJobStatus @default(PENDING)
+
+  rawResult    Json? // プロバイダーの生レスポンス（サイズ抑制のため要約を保存）
+  mappedResult Json? // 項目マッピング結果（信頼度込み）
+  error        String?
+
+  startedAt   DateTime?
+  completedAt DateTime?
+  createdAt   DateTime  @default(now())
+
+  card BusinessCard @relation(fields: [cardId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, status])
+  @@index([cardId])
+}
+
+// ---------- タグ / 接点履歴 ----------
+
+model Tag {
+  id       String  @id @default(cuid())
+  tenantId String
+  name     String
+  color    String?
+
+  tenant Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cards  CardTag[]
+
+  createdAt DateTime @default(now())
+
+  @@unique([tenantId, name])
+}
+
+model CardTag {
+  cardId String
+  tagId  String
+
+  card BusinessCard @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  tag  Tag          @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@id([cardId, tagId])
+  @@index([tagId])
+}
+
+model ContactEvent {
+  id         String           @id @default(cuid())
+  tenantId   String
+  cardId     String
+  userId     String // 記録したユーザー
+  type       ContactEventType
+  occurredAt DateTime
+  note       String?
+
+  card BusinessCard @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  user User         @relation(fields: [userId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([tenantId, cardId, occurredAt])
+}
+
+// ---------- 重複検出 ----------
+
+model DuplicateCandidate {
+  id       String          @id @default(cuid())
+  tenantId String
+  cardAId  String
+  cardBId  String
+  score    Float // 0.0-1.0 類似度
+  reason   Json? // { email: "exact", fullName: 0.91, ... } 判定根拠
+  status   DuplicateStatus @default(PENDING)
+
+  resolvedById String?
+  resolvedAt   DateTime?
+
+  cardA BusinessCard @relation("DupCardA", fields: [cardAId], references: [id], onDelete: Cascade)
+  cardB BusinessCard @relation("DupCardB", fields: [cardBId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@unique([cardAId, cardBId])
+  @@index([tenantId, status])
+}
+
+// ---------- 監査ログ ----------
+
+model ActivityLog {
+  id         String  @id @default(cuid())
+  tenantId   String
+  userId     String? // システム操作は null
+  action     String // "card.create" | "card.update" | "card.merge" | "user.invite" ...
+  targetType String // "BusinessCard" | "User" | "Company" ...
+  targetId   String
+  metadata   Json? // 変更差分など
+  ipAddress  String?
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User?  @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+  @@index([tenantId, targetType, targetId])
+}
